@@ -1,0 +1,46 @@
+name: Publish image
+
+# Builds the add-on image and pushes it to GHCR, so that Home Assistant pulls it
+# instead of building it locally. Locally built images are stored in every backup.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Image version (must match version in config.yaml)"
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to GHCR
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build and push
+        env:
+          VERSION: ${{ inputs.version }}
+          IMAGE: ghcr.io/captainnobeard/${{ matrix.arch }}-ecoflow-keepalive
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version"; exit 1; }
+          docker build --platform "${{ matrix.platform }}" \
+            --label "io.hass.type=addon" \
+            --label "io.hass.arch=${{ matrix.arch }}" \
+            --label "io.hass.version=$VERSION" \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            -t "$IMAGE:$VERSION" ecoflow-keepalive
+          docker push "$IMAGE:$VERSION"
