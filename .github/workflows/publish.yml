@@ -1,20 +1,55 @@
-name: Publish image
+name: Release
 
-# Builds the add-on image and pushes it to GHCR, so that Home Assistant pulls it
-# instead of building it locally. Locally built images are stored in every backup.
+# Builds the add-on images, pushes them to GHCR and only then raises the version
+# in config.yaml. Home Assistant offers an update as soon as the version changes
+# on master, so the images must exist before that.
+#
+# How to release: add a "## x.y.z" section to CHANGELOG.md on master, then run
+# this workflow with that version.
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Image version (must match version in config.yaml)"
+        description: "New version, e.g. 1.0.6 (needs an entry in CHANGELOG.md)"
         required: true
+      dry_run:
+        description: "Test only: build, but publish nothing"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-  packages: write
+
+concurrency:
+  group: release
+
+env:
+  VERSION: ${{ inputs.version }}
+  DRY_RUN: ${{ inputs.dry_run }}
 
 jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check version, branch and changelog
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Invalid version, expected x.y.z"
+          current=$(sed -n 's/^version: "\(.*\)"$/\1/p' ecoflow-keepalive/config.yaml)
+          [[ -n "$current" ]] || fail "No version found in config.yaml"
+          newest=$(printf '%s\n' "$current" "$VERSION" | sort -V | tail -n 1)
+          [[ "$VERSION" != "$current" && "$newest" == "$VERSION" ]] || fail "$VERSION is not newer than $current"
+          if [[ "$DRY_RUN" != "true" ]]; then
+            [[ "$GITHUB_REF" == "refs/heads/master" ]] || fail "Releases must run on master"
+            grep -qxF "## $VERSION" ecoflow-keepalive/CHANGELOG.md || fail "CHANGELOG.md has no '## $VERSION' section"
+          fi
+
   build:
+    needs: check
+    permissions:
+      contents: read
+      packages: write
     strategy:
       matrix:
         include:
@@ -25,22 +60,51 @@ jobs:
             platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      PLATFORM: ${{ matrix.platform }}
+      IMAGE: ghcr.io/captainnobeard/${{ matrix.arch }}-ecoflow-keepalive
     steps:
-      - uses: actions/checkout@v4
-      - name: Log in to GHCR
+      - uses: actions/checkout@v5
+      - name: Build
+        run: |
+          docker build --platform "$PLATFORM" \
+            --label "io.hass.type=addon" \
+            --label "io.hass.arch=$ARCH" \
+            --label "io.hass.version=$VERSION" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            -t "$IMAGE:$VERSION" ecoflow-keepalive
+      - name: Push
+        if: ${{ !inputs.dry_run }}
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: echo "$TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-      - name: Build and push
-        env:
-          VERSION: ${{ inputs.version }}
-          IMAGE: ghcr.io/captainnobeard/${{ matrix.arch }}-ecoflow-keepalive
         run: |
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version"; exit 1; }
-          docker build --platform "${{ matrix.platform }}" \
-            --label "io.hass.type=addon" \
-            --label "io.hass.arch=${{ matrix.arch }}" \
-            --label "io.hass.version=$VERSION" \
-            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
-            -t "$IMAGE:$VERSION" ecoflow-keepalive
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$IMAGE:$VERSION"
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check that both images can be pulled without login
+        if: ${{ !inputs.dry_run }}
+        run: |
+          for arch in amd64 aarch64; do
+            docker manifest inspect "ghcr.io/captainnobeard/$arch-ecoflow-keepalive:$VERSION" > /dev/null
+          done
+      - name: Raise version
+        run: |
+          sed -i "s/^version: \".*\"$/version: \"$VERSION\"/" ecoflow-keepalive/config.yaml
+          sed -i "s/^  \"version\": \".*\",$/  \"version\": \"$VERSION\",/" ecoflow-keepalive/package.json
+          grep -qxF "version: \"$VERSION\"" ecoflow-keepalive/config.yaml
+          git diff
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Release v$VERSION"
+      - name: Publish version
+        if: ${{ !inputs.dry_run }}
+        # Rejected if master has changed since the build started
+        run: git push origin HEAD:master
