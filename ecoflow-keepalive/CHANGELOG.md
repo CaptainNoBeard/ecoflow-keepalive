@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.0.5
+- Use prebuilt images from GHCR instead of building locally. Home Assistant no longer stores the add-on image (about 940 MB) in every backup.
+
 ## 1.0.4
 - Removed deprecated `build.yaml` to silence Supervisor warnings.
 - Fixed version consistency.
