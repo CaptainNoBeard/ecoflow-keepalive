@@ -1,7 +1,8 @@
 name: "EcoFlow Keepalive"
 description: "Headless keep-alive for EcoFlow user portal"
-version: "1.0.4"
+version: "1.0.5"
 slug: "ecoflow_keepalive"
+image: "ghcr.io/captainnobeard/{arch}-ecoflow-keepalive"
 init: false
 arch:
   - aarch64
